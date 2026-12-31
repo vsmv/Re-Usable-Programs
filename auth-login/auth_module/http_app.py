@@ -1,0 +1,69 @@
+from __future__ import annotations
+import hmac,json
+from http.cookies import SimpleCookie
+from urllib.parse import parse_qs
+from .service import AuthError,AuthService
+from .openapi import openapi_spec
+
+def make_wsgi_app(svc:AuthService):
+    """Zero-dependency WSGI adapter. FastAPI/Flask hosts can call AuthService directly (see README)."""
+    cfg=svc.cfg
+    def cookie(raw,max_age=None):
+        c=f"{cfg.cookie_name}={raw}; Path=/; HttpOnly; SameSite=Lax"
+        if cfg.cookie_secure: c+="; Secure"
+        if max_age is not None: c+=f"; Max-Age={max_age}"
+        return c
+    def app(environ,start_response):
+        method,path=environ["REQUEST_METHOD"],environ["PATH_INFO"]
+        length=int(environ.get("CONTENT_LENGTH") or 0)
+        body=environ["wsgi.input"].read(length) if length else b""
+        try: data=json.loads(body or b"{}")
+        except Exception: data={}
+        qs={k:v[0] for k,v in parse_qs(environ.get("QUERY_STRING","")).items()}
+        cookies=SimpleCookie(environ.get("HTTP_COOKIE",""))
+        raw=cookies[cfg.cookie_name].value if cfg.cookie_name in cookies else None
+        def send(status,obj,extra=None):
+            payload=json.dumps(obj).encode()
+            start_response(f"{status} X",[("Content-Type","application/json"),("Content-Length",str(len(payload)))]+(extra or []))
+            return [payload]
+        def need_csrf():
+            # Cookie-authenticated POSTs require double-submit CSRF header.
+            if raw and svc.session_user(raw):
+                if not hmac.compare_digest(environ.get("HTTP_X_CSRF_TOKEN",""),svc.csrf_for(raw)):
+                    raise AuthError("CSRF check failed.",403)
+        try:
+            if method=="GET" and path=="/auth/openapi.json": return send(200,openapi_spec(cfg))
+            if method=="GET" and path=="/auth/google/start":
+                start_response("302 Found",[("Location",svc.google_start(qs.get("next","/")))]); return [b""]
+            if method=="GET" and path=="/auth/google/callback":
+                raw_sess,nxt=svc.google_callback(qs.get("code",""),qs.get("state",""))
+                start_response("302 Found",[("Location",nxt),("Set-Cookie",cookie(raw_sess,cfg.session_ttl))]); return [b""]
+            if method=="GET" and path=="/auth/me":
+                u=svc.session_user(raw)
+                return send(200,{"user":{"id":u["id"],"email":u["email"]},"csrf":svc.csrf_for(raw)} if u else {"user":None})
+            if method=="GET" and path=="/auth/google-recovery":
+                return send(200,{"url":svc.google_recovery_url(),"note":"Official Google account recovery. This app never resets your Gmail password."})
+            if method!="POST": return send(404,{"error":"not found"})
+            if path=="/auth/register":
+                msg=svc.register(data["email"],data["password"])
+                return send(201,{"ok":True,"message":msg,"next":"verify_email_then_password_login"})  # no session until verified+password
+            if path=="/auth/verify-email/request": return send(200,{"message":svc.request_email_verification(data["email"])})
+            if path=="/auth/verify-email/verify":
+                svc.verify_email_otp(data["email"],data["code"])
+                return send(200,{"ok":True,"message":"Email verified. Sign in with your password."})  # OTP does not log in
+            if path=="/auth/login":
+                s=svc.login(data["email"],data["password"]); return send(200,{"ok":True,"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
+            if path=="/auth/otp/request": return send(200,{"message":svc.request_otp(data["email"])})
+            if path=="/auth/otp/verify":
+                s=svc.verify_otp(data["email"],data["code"]); return send(200,{"ok":True,"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
+            if path=="/auth/forgot": return send(200,{"message":svc.forgot_password(data["email"])})
+            if path=="/auth/forgot/otp/request": return send(200,{"message":svc.request_reset_otp(data["email"])})
+            if path=="/auth/forgot/otp/verify": return send(200,{"reset_token":svc.verify_reset_otp(data["email"],data["code"])})
+            if path=="/auth/reset": svc.reset_password(data["token"],data["password"]); return send(200,{"ok":True})
+            if path=="/auth/logout": need_csrf(); svc.logout(raw); return send(200,{"ok":True},[("Set-Cookie",cookie("",0))])
+            if path=="/auth/change-password":
+                need_csrf(); svc.change_password(raw or "",data["current"],data["new"]); return send(200,{"ok":True})
+            return send(404,{"error":"not found"})
+        except AuthError as e: return send(e.status,{"error":str(e)})
+        except KeyError as e: return send(400,{"error":f"missing field {e}"})
+    return app
