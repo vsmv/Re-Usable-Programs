@@ -4,6 +4,7 @@ from http.cookies import SimpleCookie
 from urllib.parse import parse_qs
 from .service import AuthError,AuthService
 from .openapi import openapi_spec
+from .ui import login_ui_spec
 
 def make_wsgi_app(svc:AuthService):
     """Zero-dependency WSGI adapter. FastAPI/Flask hosts can call AuthService directly (see README)."""
@@ -14,12 +15,34 @@ def make_wsgi_app(svc:AuthService):
         if max_age is not None: c+=f"; Max-Age={max_age}"
         return c
     def app(environ,start_response):
-        method,path=environ["REQUEST_METHOD"],environ["PATH_INFO"]
-        length=int(environ.get("CONTENT_LENGTH") or 0)
-        body=environ["wsgi.input"].read(length) if length else b""
+        method,path=environ.get("REQUEST_METHOD",""),environ.get("PATH_INFO","")
+        try: length=int(environ.get("CONTENT_LENGTH") or 0)
+        except (TypeError,ValueError):
+            start_response("400 X",[("Content-Type","application/json")])
+            return [json.dumps({"error":"Bad Content-Length."}).encode()]
+        if length<0 or length>65536:
+            start_response("400 X",[("Content-Type","application/json")])
+            return [json.dumps({"error":"Request too large."}).encode()]
+        try: body=environ["wsgi.input"].read(length) if length else b""
+        except Exception:
+            start_response("400 X",[("Content-Type","application/json")])
+            return [json.dumps({"error":"Bad request body."}).encode()]
         try: data=json.loads(body or b"{}")
-        except Exception: data={}
-        qs={k:v[0] for k,v in parse_qs(environ.get("QUERY_STRING","")).items()}
+        except Exception:
+            start_response("400 X",[("Content-Type","application/json")])
+            return [json.dumps({"error":"Malformed JSON."}).encode()]
+        if not isinstance(data,dict) or any(not isinstance(v,str) for v in data.values()):
+            start_response("400 X",[("Content-Type","application/json")])
+            return [json.dumps({"error":"JSON object with string fields required."}).encode()]
+        # Query-key ALLOWLIST per route (not a denylist): credentials travel
+        # by POST body only, never in the URL. Sole exemptions are the OIDC
+        # start next-path and callback code/state, by protocol design.
+        qs={k:v[0] for k,v in parse_qs(environ.get("QUERY_STRING","").replace(";","&"),keep_blank_values=True).items()}
+        allowed_qs={"/auth/google/start":{"next"},
+                    "/auth/google/callback":{"code","state","error","scope","authuser","prompt"}}.get(path,set())
+        if any(k not in allowed_qs for k in qs):
+            start_response("400 X",[("Content-Type","application/json")])
+            return [json.dumps({"error":"Credentials must be sent by POST, never in the URL."}).encode()]
         cookies=SimpleCookie(environ.get("HTTP_COOKIE",""))
         raw=cookies[cfg.cookie_name].value if cfg.cookie_name in cookies else None
         def send(status,obj,extra=None):
@@ -40,19 +63,36 @@ def make_wsgi_app(svc:AuthService):
                 start_response("302 Found",[("Location",nxt),("Set-Cookie",cookie(raw_sess,cfg.session_ttl))]); return [b""]
             if method=="GET" and path=="/auth/me":
                 u=svc.session_user(raw)
-                return send(200,{"user":{"id":u["id"],"email":u["email"]},"csrf":svc.csrf_for(raw)} if u else {"user":None})
+                return send(200,{"user":svc.public_user(u),"account_actions":svc.account_actions(u),
+                                 "csrf":svc.csrf_for(raw)} if u else {"user":None})
+            if method=="GET" and path=="/auth/ui-spec":
+                return send(200,login_ui_spec(cfg))
+            if method=="GET" and path==cfg.admin_entry_path:
+                if not cfg.admin_login_enabled: return send(404,{"error":"not found"})
+                return send(200,login_ui_spec(cfg))  # host renders; admin entry discoverable
             if method=="GET" and path=="/auth/google-recovery":
                 return send(200,{"url":svc.google_recovery_url(),"note":"Official Google account recovery. This app never resets your Gmail password."})
             if method!="POST": return send(404,{"error":"not found"})
             if path=="/auth/register":
-                msg=svc.register(data["email"],data["password"])
+                msg=svc.register(data["email"],data["password"],data.get("name",""))
                 return send(201,{"ok":True,"message":msg,"next":"verify_email_then_password_login"})  # no session until verified+password
             if path=="/auth/verify-email/request": return send(200,{"message":svc.request_email_verification(data["email"])})
             if path=="/auth/verify-email/verify":
                 svc.verify_email_otp(data["email"],data["code"])
                 return send(200,{"ok":True,"message":"Email verified. Sign in with your password."})  # OTP does not log in
             if path=="/auth/login":
-                s=svc.login(data["email"],data["password"]); return send(200,{"ok":True,"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
+                s=svc.login(data["email"],data["password"])
+                return send(200,{"ok":True,"user":svc.public_user(svc.session_user(s)),"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
+            if path=="/auth/gmail/request":
+                return send(200,{"message":svc.request_gmail_otp(data["email"],data.get("name",""))})
+            if path=="/auth/gmail/verify":
+                s=svc.verify_gmail_otp(data["email"],data["code"])
+                return send(200,{"ok":True,"user":svc.public_user(svc.session_user(s)),"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
+            if path=="/auth/admin/login":
+                s=svc.admin_login(data["identifier"],data["password"])
+                return send(200,{"ok":True,"user":svc.public_user(svc.session_user(s)),"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
+            if path=="/auth/set-password":
+                need_csrf(); svc.set_password(raw or "",data["new"],data.get("current","")); return send(200,{"ok":True})
             if path=="/auth/otp/request": return send(200,{"message":svc.request_otp(data["email"])})
             if path=="/auth/otp/verify":
                 s=svc.verify_otp(data["email"],data["code"]); return send(200,{"ok":True,"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
@@ -66,4 +106,5 @@ def make_wsgi_app(svc:AuthService):
             return send(404,{"error":"not found"})
         except AuthError as e: return send(e.status,{"error":str(e)})
         except KeyError as e: return send(400,{"error":f"missing field {e}"})
+        except Exception: return send(500,{"error":"Internal error."})  # e.g. mailer down; no detail leak
     return app

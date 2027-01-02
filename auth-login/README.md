@@ -1,9 +1,21 @@
 # Auth Login — Re-Usable Programs
 
-A reusable, modular login program any web app can drop in: **Google (Gmail)
-login, email + password login with one-time OTP email verification, forgot /
-change password** — for Gmail, Zoho, Outlook, Yahoo and any company email
-domain, at **zero provider cost**.
+A reusable, modular login program any web app can drop in, with three
+finalised login modes:
+
+- **Gmail users — "Login with Gmail + OTP"** (manual one-time code to the
+  Gmail mailbox, accurately labelled, *not* Google OAuth), or **"Sign in
+  with Google"** (real Google OIDC) as a separate provider mode. Same Gmail
+  ID + OTP returns the **same backend user ID** every login, no duplicate.
+  Gmail/OIDC accounts have **no password provision at all**: no set, change
+  or forgot-password UI, and the backend rejects those operations (403).
+- **Individual non-Gmail email users** — create account with email +
+  passcode, one-time OTP email verification, passcode login, forgot /
+  change passcode with OTP.
+- **Admin / staff** — separate discoverable entry (default `/admin`),
+  passcode login by POST only, role-gated.
+
+Zero provider cost for Gmail, Zoho, Outlook, Yahoo and any company domain.
 
 - **Zero dependencies** — Python 3.11+ standard library only.
 - **One module, config per app** — same code in every app; only `AuthConfig`
@@ -13,25 +25,33 @@ domain, at **zero provider cost**.
 
 ## How login works (the flow)
 
-1. **Register** with email + password → a 6-digit **one-time OTP** is emailed
-   to verify the mailbox (Gmail / Zoho / Outlook / Yahoo / any domain).
-2. **Verify email once** with that OTP. Verification does **not** log you in.
-3. **All regular login is password** (or Google login). OTP is *not* a
-   regular login method — OTP-login endpoints are disabled by default.
-4. **Forgot password** → reset **link** or reset **OTP** to the mailbox →
-   set a new password. All existing sessions are revoked.
-5. **Change password** while signed in (current password required); other
-   sessions are revoked.
-6. **Forgot your Gmail password?** The module only links to Google's official
+1. **Gmail login:** enter name + Gmail address → 6-digit code emailed to
+   that Gmail → verify → signed in. Re-login with the same Gmail
+   (case/space-insensitive) + a fresh code returns the **same user ID**;
+   no duplicate account, password hash stays `NULL`/untouched, and there is
+   **no set/change/forgot-password provision** in UI or API. Passcode login
+   for a Gmail-OTP account is locked (403).
+2. **Google OIDC login** (optional, separate mode): "Sign in with Google",
+   authorization-code + PKCE. Same no-local-password rule.
+3. **Individual account:** register non-Gmail email + passcode → one-time
+   OTP verifies the mailbox (verification alone does not log you in) →
+   passcode login. **Forgot** → reset link or OTP → new passcode, sessions
+   revoked. **Change** while signed in (current passcode required).
+4. **Admin login:** entry page `/admin` (configurable), identifier +
+   passcode by POST only, hashed passcode, lockout, `admin` role required.
+5. **Forgot your Gmail password?** The module only links to Google's official
    recovery page. It never asks for, stores, or automates a Gmail password.
+6. **Logout** deletes the server session; the host clears client hash/state.
+   Account/history data is persistent server-side, never "this session only".
 
-| User's email | Google login | OTP email verification | Password login | Forgot password | Cost |
-|---|---|---|---|---|---|
-| Gmail | ✅ | ✅ | ✅ | link or OTP | Free |
-| Zoho | — | ✅ | ✅ | link or OTP | Free |
-| Outlook / Hotmail / Live | — | ✅ | ✅ | link or OTP | Free |
-| Yahoo / Ymail | — | ✅ | ✅ | link or OTP | Free |
-| Any company domain | — | ✅ | ✅ | link or OTP | Free |
+| User's email | Login mode | Password provision | Forgot/change | Cost |
+|---|---|---|---|---|
+| Gmail | Gmail + OTP, or Google OIDC | **None — no set/change/forgot** | — | Free |
+| Zoho | Email + passcode, OTP verification | ✅ | link or OTP | Free |
+| Outlook / Hotmail / Live | Email + passcode, OTP verification | ✅ | link or OTP | Free |
+| Yahoo / Ymail | Email + passcode, OTP verification | ✅ | link or OTP | Free |
+| Any company domain | Email + passcode, OTP verification | ✅ | link or OTP | Free |
+| Admin / staff | `/admin` identifier + passcode | ✅ | forgot link/OTP + change | Free |
 
 Why free: verification/forgot codes are sent from a mailbox **you already
 own** (SMTP or Zoho Mail API); the user simply reads the code in their own
@@ -76,27 +96,38 @@ cfg = AuthConfig(
     google_client_secret_env="MYAPP_GOOGLE_CLIENT_SECRET",  # env var NAME only
     google_redirect_uri="https://example.com/auth/google/callback",
     allowed_redirect_paths=("/", "/dashboard"),
+    user_id_prefix="USR",          # USR-<random suffix>, never sequential
+    admin_entry_path="/admin",     # discoverable admin entry
 )
 mailer = smtp_mailer(**SMTP_PRESETS["zoho"], username="support@example.com",
                      password_env="MYAPP_SMTP_PASSWORD",  # env var NAME only
                      from_addr="support@example.com")
 svc = AuthService(cfg, store=SqliteStore("auth.db"), mailer=mailer,
                   http_post=http_post, http_get=http_get)
-app = make_wsgi_app(svc)   # WSGI app: mount under /auth, or call svc.* directly
+app = make_wsgi_app(svc)   # WSGI app serving /auth/* and /admin at root; or call svc.* directly
 ```
 
-Run it standalone for a smoke test:
+Run it standalone for a smoke test (dev only, plain HTTP on localhost):
 
 ```bash
-MYAPP_GOOGLE_CLIENT_SECRET=... MYAPP_SMTP_PASSWORD=... \
-python3 -c "from wsgiref.simple_server import make_server; \
-from examples.apps import WEB_APP; print('see README integration notes')"
+python3 - <<'EOF'
+from wsgiref.simple_server import make_server
+from auth_module import AuthConfig, AuthService, MemoryStore, make_wsgi_app
+cfg = AuthConfig(app_id="myapp", base_url="http://localhost:8000",
+                 cookie_secure=False, user_id_prefix="USR")
+svc = AuthService(cfg, store=MemoryStore(),
+                  mailer=lambda e, s, b: print("MAIL", e, s, b))
+make_server("127.0.0.1", 8000, make_wsgi_app(svc)).serve_forever()
+EOF
+# then: curl localhost:8000/auth/ui-spec ; curl localhost:8000/admin
 ```
 
 In production, mount `app` behind your framework / reverse proxy with HTTPS,
-or call `AuthService` methods (`register`, `verify_email_otp`, `login`,
-`forgot_password`, `verify_reset_otp`, `reset_password`, `change_password`,
-`google_start`, `google_callback`, `session_user`, `logout`) from your own
+or call `AuthService` methods (`request_gmail_otp`, `verify_gmail_otp`,
+`register`, `verify_email_otp`, `login`, `admin_login`, `forgot_password`,
+`verify_reset_otp`, `reset_password`, `change_password`, `google_start`,
+`google_callback`, `public_user`, `account_actions`, `require_role`,
+`session_user`, `logout`) from your own
 Flask/FastAPI/Django routes. Generic per-app configs: `examples/apps.py`.
 
 ## Environment variables
@@ -109,6 +140,7 @@ your host environment / secret manager:
 | `MYAPP_GOOGLE_CLIENT_SECRET` | Google login | OAuth client secret from Google Cloud Console |
 | `MYAPP_SMTP_PASSWORD` | Sending mail via SMTP | Mailbox password / app password |
 | `MYAPP_ZOHO_TOKEN` | Sending mail via Zoho API | Zoho Mail API OAuth token (instead of SMTP) |
+| `AUTH_OTP_PEPPER` | OTP hashing | Long random secret; **required in production / multi-instance** |
 
 Rename the prefix per app (`MYAPP_…` → `YOURAPP_…`) and pass the *name* in
 config (`google_client_secret_env=`, `password_env=`, `token_env=`).
@@ -166,20 +198,35 @@ OpenAPI 3.1 spec is served at `GET /auth/openapi.json`.
 | `POST /auth/register` | Email + password; sends one-time verification OTP, **no session** |
 | `POST /auth/verify-email/request` | Resend verification OTP (enumeration-safe, max 3/hour/email) |
 | `POST /auth/verify-email/verify` | Verify email once with OTP; then password login |
-| `POST /auth/login` | Email + password (verified email required, enumeration-safe) |
+| `POST /auth/gmail/request` | Login with Gmail + OTP: request code (manual OTP, **not** Google OAuth) |
+| `POST /auth/gmail/verify` | Verify Gmail OTP → session + user contract; same Gmail = same user ID |
+| `POST /auth/login` | Individual email + passcode (Gmail/OIDC accounts: 403, passcode login locked) |
+| `GET /admin` | Admin entry / login UI spec (path configurable) |
+| `POST /auth/admin/login` | Admin identifier + passcode, POST only, role + lockout |
+| `GET /auth/ui-spec` | Login UI spec: labels, POST forms, field types/autocomplete |
+| `POST /auth/set-password` | Alias of change-password; Gmail/OIDC accounts get 403 |
 | `POST /auth/logout` | Real logout — server session deleted (CSRF header required) |
-| `GET /auth/me` | Current user + CSRF token |
+| `GET /auth/me` | User contract + `account_actions` + CSRF token |
 | `GET /auth/google/start?next=/path` | Start Google login (allowlisted `next` only) |
 | `GET /auth/google/callback` | Google OAuth redirect target |
 | `GET /auth/google-recovery` | Link to official Google account recovery |
 | `POST /auth/forgot` | Forgot password: reset link by email (enumeration-safe) |
-| `POST /auth/forgot/otp/request` | Forgot password: OTP to any mailbox (rate-limited) |
+| `POST /auth/forgot/otp/request` | Forgot password: OTP to password-account mailbox (rate-limited; Gmail/OIDC get none) |
 | `POST /auth/forgot/otp/verify` | Verify reset OTP → single-use reset token |
 | `POST /auth/reset` | Set new password with single-use token; revokes all sessions |
-| `POST /auth/change-password` | Change password (current password + CSRF); revokes other sessions |
-| `POST /auth/otp/request` · `/auth/otp/verify` | OTP login — **disabled by default (403)**; legacy opt-in only |
+| `POST /auth/change-password` | Change password, password accounts only (Gmail/OIDC 403); revokes other sessions |
+| `POST /auth/otp/request` · `/auth/otp/verify` | Legacy generic email-OTP login — **disabled by default (403)**; Gmail + OTP above is the supported OTP login |
 
-Cookie POSTs require header `X-CSRF-Token` (value from `GET /auth/me`).
+Authenticated cookie POSTs (logout, change/set-password) require header
+`X-CSRF-Token` (value from `GET /auth/me`).
+
+**User contract** (login responses + `GET /auth/me`): `id`, `email`,
+`display_name`, `role`, `login_method`
+(`gmail_otp` | `google_oidc` | `password`), `email_verified`,
+`passcode_required`, `password_change_allowed`, `same_gmail_login`.
+Render account UI from `account_actions` — it never contains a password
+action for Gmail/OIDC accounts. The OTP sender/backend mailbox is never
+exposed in any UI or API response.
 
 ## Configuration reference (`AuthConfig`)
 
@@ -195,23 +242,72 @@ Cookie POSTs require header `X-CSRF-Token` (value from `GET /auth/me`).
 | `reset_ttl` | 1800s | Reset-link lifetime |
 | `login_max_failures` / `login_lockout` | 8 / 900s | Login lockout |
 | `cookie_name` / `cookie_secure` | `"session"` / `True` | Session cookie (`HttpOnly; Secure; SameSite=Lax`) |
-| `min_password_len` | 10 | Minimum password length |
-| `require_email_verification` | `True` | One-time OTP verification before password login |
-| `otp_login_enabled` | `False` | Leave off: OTP is verification/forgot only, not a login |
+| `min_password_len` / `max_password_len` | 10 / 128 | Passcode policy (individual/admin) |
+| `gmail_otp_enabled` | `True` | Gmail + OTP login mode |
+| `gmail_domains` | gmail.com, googlemail.com | Domains treated as Gmail |
+| `allow_gmail_password_registration` | `False` | Legacy only: allow password accounts on Gmail addresses |
+| `password_login_enabled` | `True` | Individual email + passcode mode |
+| `google_oidc_enabled` | `True` | Google OIDC mode (needs client config) |
+| `admin_login_enabled` / `admin_entry_path` | `True` / `/admin` | Admin entry + login |
+| `user_id_prefix` | `""` | e.g. `"USR"` → `USR-<random>`; existing IDs never rewritten |
+| `default_role` / `admin_role` | `user` / `admin` | RBAC roles (`require_role` hook) |
+| `require_email_verification` | `True` | One-time OTP verification before passcode login |
+| `otp_login_enabled` | `False` | Legacy generic email-OTP login; leave off |
+| `otp_pepper_env` | `AUTH_OTP_PEPPER` | Env var NAME holding the OTP HMAC pepper |
+
+## Setting-change trace (standing rule)
+
+Changing any setting must trace data + action flow and update every layer:
+**config → service enforcement → HTTP API → UI spec → OpenAPI → README →
+examples → tests**. Mode toggles are the worked example:
+`gmail_otp_enabled` / `password_login_enabled` / `google_oidc_enabled` /
+`admin_login_enabled` each (a) block the service method with 403,
+(b) remove the form from `login_ui_spec`, (c) remove the paths from the
+published OpenAPI, and (d) are covered by `SettingsTrace` tests.
+`admin_entry_path`, `user_id_prefix`, `cookie_name`/`session_ttl`,
+`otp_pepper_env` and role names propagate the same way. A setting that
+only hides UI is a defect.
 
 ## Security design
 
 - Passwords hashed with **scrypt** (stdlib; documented swap point for
   Argon2id in `crypto.py` if your host app provides it).
-- OTPs, reset tokens and session IDs stored **hashed** (SHA-256 of
-  high-entropy values), single-use, short-lived; attempt + rate limits.
-- Enumeration-safe register/login/forgot responses with dummy-hash timing.
-- Sessions opaque + hashed at rest, rotated at login, deleted at logout,
-  revoked on password reset/change; CSRF double-submit on cookie POSTs.
+- OTPs stored as **HMAC-SHA256 with a server pepper** (set
+  `AUTH_OTP_PEPPER` via `otp_pepper_env` in production/multi-instance),
+  single-use, short-lived; attempt + rate limits (3/hour/mailbox per flow, Gmail
+  aliases canonicalised to one mailbox). Reset/session tokens are
+  high-entropy and stored SHA-256-hashed.
+- Forgot/reset responses are enumeration-safe; wrong-password vs
+  unknown-email login is generic with dummy-hash timing. By design, a
+  Gmail-OTP account attempting passcode login gets explicit 403 guidance
+  ("sign in with Gmail + OTP") and duplicate registration gets 409.
+- Sessions opaque + hashed at rest, fresh ID issued at each login, deleted
+  at logout, revoked on password reset/change; CSRF double-submit on
+  authenticated cookie POSTs.
 - Login lockout, open-redirect allowlist, audit events with no secrets.
+- Credentials by **POST body only**: any password/passcode/OTP in a URL
+  query is rejected (400) and never echoed or logged (sole exemption:
+  Google OIDC callback `code`+`state`, by protocol design).
+- Gmail/OIDC no-password rule is enforced in the **backend** (403 on
+  set/change/reset/aliases, passcode login locked), not just hidden in UI.
+- UI spec (`login_ui_spec`) ships correct field `type`/`autocomplete`
+  (`password`/`current-password`, `new-password`, `one-time-code` +
+  numeric inputmode) and distinct field names per form, so saved-login
+  fill cannot overwrite another form's identifier.
+- New user IDs are random/non-sequential (optional prefix); existing IDs
+  are preserved on migration. Silent account merge/conversion between
+  login modes is blocked (409).
 - Existing pre-verification user records (no `email_verified` field) are
   treated as verified for migration; new registrations start unverified.
   Password reset via mailbox link/OTP also marks the email verified.
+
+**Concurrency scope:** counters, lockout and single-use tokens are atomic
+within one process (locks + slow-store safe). Multi-instance deployments
+must provide store-level atomicity (CAS/transactions in your `Store`) or a
+single writer; `AUTH_OTP_PEPPER` alone does not make counters atomic
+across processes. The emailed reset link points at
+`{base_url}/auth/reset?token=…` — the **host app serves that page** and
+POSTs the token + new password to `POST /auth/reset`.
 
 **Host-app duties:** serve over HTTPS; add per-IP rate limits at your
 reverse proxy; back up / scale the store (implement `Store` for Postgres at
@@ -224,7 +320,12 @@ not included — Google accounts bring their own 2-Step Verification.
 python3 -m unittest discover -s tests -v
 ```
 
-25 tests: happy paths plus adversarial cases — unverified-login block,
+54 tests: happy paths plus adversarial cases — Gmail same-ID re-login with
+no duplicate and hash `NULL`, no password provision in UI/API (403),
+passcode-login lock, Gmail password-registration rejection, Gmail OTP
+expiry/attempts/rate-limit, individual forgot/change, admin role/lockout,
+UI-spec labels/field semantics, credential-in-URL rejection,
+unverified-login block,
 OTP-login disabled, verification one-time/expiry/resend, enumeration,
 lockout, reset/OTP reuse + expiry + attempts + rate-limit, bad
 `aud`/`nonce`/`iss`/`exp`, unverified-email merge, state replay, open
@@ -236,7 +337,7 @@ end-to-end flows for Gmail/Zoho/Outlook/Yahoo/company domains.
 
 ```
 auth-login/
-├── auth_module/        # the reusable module (config, service, crypto,
+├── auth_module/        # the reusable module (config, service, crypto, ui,
 │                       #   store, http_app, openapi, providers, mailers, transport)
 ├── examples/apps.py    # generic per-app config examples
 ├── tests/              # unittest suite (no external test dependencies)

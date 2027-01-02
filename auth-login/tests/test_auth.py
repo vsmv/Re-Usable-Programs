@@ -154,7 +154,8 @@ class GoogleOidc(unittest.TestCase):
     @classmethod
     def setUpClass(cls): cls.key,cls.n,cls.e=rsa_keypair()
     def svc_with(self,claims_mut=None):
-        svc,mail,clock=make()
+        # allow_gmail_password_registration: legacy pre-existing password account
+        svc,mail,clock=make(allow_gmail_password_registration=True)
         url=svc.google_start("/dashboard")
         self.assertIn("code_challenge_method=S256",url); self.assertIn("nonce=",url); self.assertIn("state=",url)
         state=re.search(r"state=([\w\-]+)",url).group(1); nonce=re.search(r"nonce=([\w\-]+)",url).group(1)

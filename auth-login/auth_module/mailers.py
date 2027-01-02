@@ -11,7 +11,7 @@ from email.message import EmailMessage
 def smtp_mailer(*, host: str, port: int, username: str, password_env: str,
                 from_addr: str, use_tls: bool = True, smtp_factory=None):
     """Mailer over an existing SMTP mailbox (Zoho/Gmail/Outlook/Yahoo/company),
-    within that mailbox's own sending limits — ₹0 incremental.
+    within that mailbox's own sending limits — zero-cost incremental.
     smtp_factory injectable for tests."""
     factory = smtp_factory or smtplib.SMTP
 
@@ -40,7 +40,7 @@ SMTP_PRESETS = {
 
 def zoho_api_mailer(*, account_id: str, from_addr: str, token_env: str,
                     http_post, api_base: str = "https://mail.zoho.in/api"):
-    """Mailer via Zoho Mail API using the already-owned Zoho mailbox (₹0).
+    """Mailer via Zoho Mail API using the already-owned Zoho mailbox (zero-cost).
     http_post(url, headers, json_dict) injected by host; token from env name."""
     def send(to: str, subject: str, body: str) -> None:
         token = os.environ.get(token_env, "")

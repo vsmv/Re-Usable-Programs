@@ -18,6 +18,8 @@ class MemoryStore:
         with self._l: self._d.get(coll,{}).pop(key,None)
     def all(self,coll):
         with self._l: return [dict(v) for v in self._d.get(coll,{}).values()]
+    def keys(self,coll):
+        with self._l: return list(self._d.get(coll,{}).keys())
 
 class SqliteStore:
     """Durable default for small apps. Swap for Postgres by implementing Store."""
@@ -35,3 +37,5 @@ class SqliteStore:
         with self._l: self.db.execute("DELETE FROM kv WHERE coll=? AND key=?",(coll,key)); self.db.commit()
     def all(self,coll):
         with self._l: return [json.loads(r[0]) for r in self.db.execute("SELECT val FROM kv WHERE coll=?",(coll,))]
+    def keys(self,coll):
+        with self._l: return [r[0] for r in self.db.execute("SELECT key FROM kv WHERE coll=?",(coll,))]

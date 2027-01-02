@@ -28,22 +28,56 @@ class AuthConfig:
     cookie_name:str="session"
     cookie_secure:bool=True
     min_password_len:int=10
-    otp_login_enabled:bool=False       # Design rule: OTP is NOT a regular login
+    max_password_len:int=128
+    # Finalised login modes (all configurable per app):
+    password_login_enabled:bool=True        # individual non-Gmail email + passcode
+    gmail_otp_enabled:bool=True             # Gmail + OTP login, NO password provision
+    gmail_domains:tuple[str,...]=("gmail.com","googlemail.com")
+    allow_gmail_password_registration:bool=False  # Gmail addresses use Gmail+OTP/OIDC
+    google_oidc_enabled:bool=True           # separate provider mode, same no-local-password rule
+    admin_login_enabled:bool=True
+    admin_entry_path:str="/admin"           # discoverable admin entry (POST login API below)
+    user_id_prefix:str=""                   # e.g. "USR" -> USR-<random>, never sequential
+    default_role:str="user"
+    admin_role:str="admin"
+    otp_login_enabled:bool=False       # legacy generic email-OTP login; Gmail+OTP is separate above
+    otp_pepper_env:str="AUTH_OTP_PEPPER"  # env NAME; set in prod/multi-instance (OTP HMAC pepper)
     require_email_verification:bool=True  # one-time OTP verifies email at registration
     def __post_init__(self):
         if not self.app_id or not self.base_url.startswith(("https://","http://localhost","http://127.0.0.1")):
             raise ValueError("app_id and https base_url (or localhost dev) required")
         if self.google_client_id and not self.google_redirect_uri:
             raise ValueError("google_redirect_uri required with google_client_id")
+        if (not self.admin_entry_path.startswith("/") or self.admin_entry_path.startswith("//")
+                or any(c in self.admin_entry_path for c in "?#") or self.admin_entry_path.startswith("/auth/")):
+            raise ValueError("admin_entry_path must be a clean absolute path outside /auth/")
+        if self.default_role==self.admin_role:
+            raise ValueError("default_role must differ from admin_role")
+        host=urlparse(self.base_url).hostname or ""
+        if not host or (self.base_url.startswith("http://") and host not in ("localhost","127.0.0.1")):
+            raise ValueError("base_url must be https with a host (or http localhost dev)")
     @property
     def google_client_secret(self)->str:
         return os.environ.get(self.google_client_secret_env,"") if self.google_client_secret_env else ""
     def safe_redirect(self,path:str|None)->str:
         """Relative allowlisted paths only; kills open-redirect ?next=https://evil."""
+        if not self.allowed_redirect_paths: return "/"
         if not path: return self.allowed_redirect_paths[0]
         p=urlparse(path)
-        if p.scheme or p.netloc or not path.startswith("/") or path.startswith("//"):
+        if p.scheme or p.netloc or not path.startswith("/") or path.startswith("//") or any(ord(c)<32 or c=="\\" for c in path):
             return self.allowed_redirect_paths[0]
         return path if any(path==a or (a!="/" and path.startswith(a.rstrip("/")+"/")) for a in self.allowed_redirect_paths) else self.allowed_redirect_paths[0]
     def email_allowed(self,email:str)->bool:
-        return not self.allowed_email_domains or email.rsplit("@",1)[-1] in self.allowed_email_domains
+        if not self.allowed_email_domains: return True
+        domain=email.strip().lower().rsplit("@",1)[-1]
+        allowed={d.strip().lower() for d in self.allowed_email_domains}
+        if domain in self.gmail_domains and allowed & set(self.gmail_domains): return True
+        return domain in allowed
+
+    def is_gmail(self,email:str)->bool:
+        # Gmail identity is a fact of the mailbox, not a toggle: standard
+        # Gmail domains always count, plus any configured extras.
+        if "@" not in email: return False
+        domain=email.strip().lower().rsplit("@",1)[-1]
+        configured={d.strip().lower() for d in self.gmail_domains}
+        return domain in configured or domain in ("gmail.com","googlemail.com")

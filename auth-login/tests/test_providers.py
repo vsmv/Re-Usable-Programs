@@ -16,8 +16,14 @@ class ProviderDetection(unittest.TestCase):
         for email, provider in DOMAINS:
             info = detect_email_provider(email)
             self.assertEqual(info.provider, provider, email)
-            self.assertFalse(info.otp_login)  # OTP is not a regular login
-            self.assertTrue(info.email_verification_otp and info.forgot_otp and info.forgot_link)
+            gmail = provider == "gmail"
+            # Finalised: Gmail = Gmail+OTP/OIDC, no password provision;
+            # individual non-Gmail = email+passcode with forgot/change.
+            self.assertEqual(info.otp_login, gmail)
+            self.assertEqual(info.password_login, not gmail)
+            self.assertEqual(info.password_change_allowed, not gmail)
+            self.assertEqual(info.forgot_otp, not gmail)
+            self.assertTrue(info.email_verification_otp)
             self.assertEqual(info.cost_inr, 0)
             self.assertEqual(info.google_oidc, provider == "gmail")
         self.assertTrue(all(c == 0 for _, _, c in ZERO_COST_TABLE))
@@ -27,10 +33,21 @@ class ProviderDetection(unittest.TestCase):
 
 class OtpForgotAllProviders(unittest.TestCase):
     def test_verification_otp_password_login_and_forgot_otp_each_provider(self):
-        for email, _ in DOMAINS:
+        for email, provider in DOMAINS:
             mail = []
             cfg = AuthConfig(app_id="myapp", base_url="https://example.com")
             svc = AuthService(cfg, mailer=lambda e, s, b: mail.append((e, s, b)))
+            if provider == "gmail":
+                # Gmail + OTP login, same ID on re-login, no password provision
+                svc.request_gmail_otp(email)
+                code = re.search(r"[Cc]ode: (\d{6})", mail[-1][2]).group(1)
+                s = svc.verify_gmail_otp(email, code)
+                uid = svc.session_user(s)["id"]
+                svc.request_gmail_otp(email)
+                code = re.search(r"[Cc]ode: (\d{6})", mail[-1][2]).group(1)
+                self.assertEqual(svc.session_user(svc.verify_gmail_otp(email, code))["id"], uid)
+                with self.assertRaises(Exception): svc.register(email, "correct-horse-1")
+                continue
             svc.register(email, "correct-horse-1")
             code = re.search(r"[Cc]ode: (\d{6})", mail[-1][2]).group(1)
             self.assertTrue(svc.verify_email_otp(email, code))  # one-time verification
@@ -57,8 +74,8 @@ class ZeroCostMailers(unittest.TestCase):
 
         os.environ["TEST_SMTP_PW"] = "dummy-not-a-real-secret"
         try:
-            send = smtp_mailer(**SMTP_PRESETS["zoho"], username="support@x.in",
-                               password_env="TEST_SMTP_PW", from_addr="support@x.in",
+            send = smtp_mailer(**SMTP_PRESETS["zoho"], username="support@example.com",
+                               password_env="TEST_SMTP_PW", from_addr="support@example.com",
                                smtp_factory=FakeSMTP)
             send("u@yahoo.com", "code", "code: 123456")
         finally:
@@ -72,7 +89,7 @@ class ZeroCostMailers(unittest.TestCase):
         calls = []
         os.environ["TEST_ZOHO_TOKEN"] = "dummy"
         try:
-            send = zoho_api_mailer(account_id="123", from_addr="support@x.in",
+            send = zoho_api_mailer(account_id="123", from_addr="support@example.com",
                                    token_env="TEST_ZOHO_TOKEN",
                                    http_post=lambda u, h, j: calls.append((u, h, j)))
             send("u@outlook.com", "code", "code: 123456")
