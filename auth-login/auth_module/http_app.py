@@ -1,14 +1,43 @@
 from __future__ import annotations
-import hmac,json
+import hmac,ipaddress,json
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs
-from .service import AuthError,AuthService
+from .service import AuthError,AuthService,MfaRequired
 from .openapi import openapi_spec
 from .ui import login_ui_spec
 
 def make_wsgi_app(svc:AuthService):
     """Zero-dependency WSGI adapter. FastAPI/Flask hosts can call AuthService directly (see README)."""
     cfg=svc.cfg
+    def _trusted(ip):
+        for net in getattr(cfg,"trusted_proxies",()) or ():
+            try:
+                if ipaddress.ip_address(ip) in ipaddress.ip_network(net,strict=False):
+                    return True
+            except ValueError:
+                if ip==str(net).strip(): return True
+        return False
+    def client_ip(environ):
+        # F5: XFF left end is client-spoofable. Only from a trusted
+        # peer, walk right-to-left skipping trusted proxies; first
+        # untrusted hop is the client. All trusted -> leftmost.
+        peer=environ.get("REMOTE_ADDR","")
+        if not peer or not _trusted(peer):
+            return peer
+        chain=[x.strip() for x in
+               environ.get("HTTP_X_FORWARDED_FOR","").split(",")
+               if x.strip()]
+        for hop in reversed(chain):
+            try:
+                ipaddress.ip_address(hop)
+            except ValueError:
+                return peer
+            if not _trusted(hop):
+                return hop
+        return chain[0] if chain else peer
+    def mfa_cookie(raw,max_age=300):
+        c=f"mfa_pending={raw}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+        return c+("; Secure" if cfg.cookie_secure else "")
     def cookie(raw,max_age=None):
         c=f"{cfg.cookie_name}={raw}; Path=/; HttpOnly; SameSite=Lax"
         if cfg.cookie_secure: c+="; Secure"
@@ -50,7 +79,12 @@ def make_wsgi_app(svc:AuthService):
             start_response(f"{status} X",[("Content-Type","application/json"),("Content-Length",str(len(payload)))]+(extra or []))
             return [payload]
         def need_csrf():
-            # Cookie-authenticated POSTs require double-submit CSRF header.
+            # Cookie-authenticated POSTs: Origin same-host (when
+            # present) + double-submit CSRF header. Cookie is
+            # HttpOnly + SameSite=Lax; no token in JSON for browser.
+            origin=environ.get("HTTP_ORIGIN","")
+            if origin and cfg.base_url and not origin.startswith(cfg.base_url.rstrip("/")):
+                raise AuthError("Cross-origin request rejected.",403)
             if raw and svc.session_user(raw):
                 if not hmac.compare_digest(environ.get("HTTP_X_CSRF_TOKEN",""),svc.csrf_for(raw)):
                     raise AuthError("CSRF check failed.",403)
@@ -59,12 +93,17 @@ def make_wsgi_app(svc:AuthService):
             if method=="GET" and path=="/auth/google/start":
                 start_response("302 Found",[("Location",svc.google_start(qs.get("next","/")))]); return [b""]
             if method=="GET" and path=="/auth/google/callback":
-                raw_sess,nxt=svc.google_callback(qs.get("code",""),qs.get("state",""))
+                try:
+                    raw_sess,nxt=svc.google_callback(qs.get("code",""),qs.get("state",""))
+                except MfaRequired as e:
+                    start_response("302 Found",[("Location","/#mfa"),("Set-Cookie",mfa_cookie(e.mfa_token))]); return [b""]
                 start_response("302 Found",[("Location",nxt),("Set-Cookie",cookie(raw_sess,cfg.session_ttl))]); return [b""]
             if method=="GET" and path=="/auth/me":
                 u=svc.session_user(raw)
                 return send(200,{"user":svc.public_user(u),"account_actions":svc.account_actions(u),
                                  "csrf":svc.csrf_for(raw)} if u else {"user":None})
+            if method=="GET" and path=="/auth/sessions":
+                return send(200,{"items":svc.list_sessions(raw or "")})
             if method=="GET" and path=="/auth/ui-spec":
                 return send(200,login_ui_spec(cfg))
             if method=="GET" and path==cfg.admin_entry_path:
@@ -81,29 +120,55 @@ def make_wsgi_app(svc:AuthService):
                 svc.verify_email_otp(data["email"],data["code"])
                 return send(200,{"ok":True,"message":"Email verified. Sign in with your password."})  # OTP does not log in
             if path=="/auth/login":
-                s=svc.login(data["email"],data["password"])
+                s=svc.login(data["email"],data["password"],totp_code=data.get("totp_code"),
+                            ua=environ.get("HTTP_USER_AGENT",""),ip=client_ip(environ),
+                            presented_raw=raw)
                 return send(200,{"ok":True,"user":svc.public_user(svc.session_user(s)),"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
             if path=="/auth/gmail/request":
                 return send(200,{"message":svc.request_gmail_otp(data["email"],data.get("name",""))})
             if path=="/auth/gmail/verify":
-                s=svc.verify_gmail_otp(data["email"],data["code"])
+                s=svc.verify_gmail_otp(data["email"],data["code"],totp_code=data.get("totp_code"))
                 return send(200,{"ok":True,"user":svc.public_user(svc.session_user(s)),"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
             if path=="/auth/admin/login":
-                s=svc.admin_login(data["identifier"],data["password"])
+                s=svc.admin_login(data["identifier"],data["password"],totp_code=data.get("totp_code"),
+                                  ua=environ.get("HTTP_USER_AGENT",""),ip=client_ip(environ),
+                                  presented_raw=raw)
                 return send(200,{"ok":True,"user":svc.public_user(svc.session_user(s)),"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
             if path=="/auth/set-password":
                 need_csrf(); svc.set_password(raw or "",data["new"],data.get("current","")); return send(200,{"ok":True})
             if path=="/auth/otp/request": return send(200,{"message":svc.request_otp(data["email"])})
             if path=="/auth/otp/verify":
-                s=svc.verify_otp(data["email"],data["code"]); return send(200,{"ok":True,"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
+                s=svc.verify_otp(data["email"],data["code"],totp_code=data.get("totp_code")); return send(200,{"ok":True,"csrf":svc.csrf_for(s)},[("Set-Cookie",cookie(s,cfg.session_ttl))])
             if path=="/auth/forgot": return send(200,{"message":svc.forgot_password(data["email"])})
             if path=="/auth/forgot/otp/request": return send(200,{"message":svc.request_reset_otp(data["email"])})
             if path=="/auth/forgot/otp/verify": return send(200,{"reset_token":svc.verify_reset_otp(data["email"],data["code"])})
-            if path=="/auth/reset": svc.reset_password(data["token"],data["password"]); return send(200,{"ok":True})
+            if path=="/auth/reset": svc.reset_password(data["token"],data["password"],totp_code=data.get("totp_code")); return send(200,{"ok":True})
             if path=="/auth/logout": need_csrf(); svc.logout(raw); return send(200,{"ok":True},[("Set-Cookie",cookie("",0))])
+            if path=="/auth/sessions/revoke":
+                need_csrf(); return send(200,svc.revoke_session(raw or "",data["session_id"]))
+            if path=="/auth/sessions/revoke-others":
+                need_csrf(); return send(200,svc.revoke_other_sessions(raw or ""))
+            if path=="/auth/mfa/verify":
+                mfa_raw=data.get("mfa_token") or (cookies["mfa_pending"].value if "mfa_pending" in cookies else "")
+                s=svc.verify_mfa(mfa_raw,data.get("totp_code") or data.get("code",""),
+                                 ua=environ.get("HTTP_USER_AGENT",""),ip=client_ip(environ))
+                return send(200,{"ok":True,"user":svc.public_user(svc.session_user(s)),"csrf":svc.csrf_for(s)},
+                            [("Set-Cookie",cookie(s,cfg.session_ttl)),("Set-Cookie",mfa_cookie("",0))])
+            if path=="/auth/mfa/reauth/request":
+                need_csrf(); return send(200,svc.request_totp_reauth_otp(raw or ""))
+            if path=="/auth/mfa/enroll":
+                # Client-supplied reauth flag ignored: explicit fields only.
+                need_csrf(); return send(200,svc.totp_enroll(raw or "",current_password=data.get("current_password"),current_code=data.get("current_code"),otp_code=data.get("otp_code")))
+            if path=="/auth/mfa/verify":
+                need_csrf(); return send(200,svc.totp_verify(raw or "",data["code"]))
+            if path=="/auth/mfa/disable":
+                need_csrf(); return send(200,svc.totp_disable(raw or "",code=data.get("code"),current_password=data.get("current_password")))
             if path=="/auth/change-password":
                 need_csrf(); svc.change_password(raw or "",data["current"],data["new"]); return send(200,{"ok":True})
             return send(404,{"error":"not found"})
+        except MfaRequired as e:
+            return send(401,{"error":str(e),"mfa_required":True},
+                        [("Set-Cookie",mfa_cookie(e.mfa_token))])
         except AuthError as e: return send(e.status,{"error":str(e)})
         except KeyError as e: return send(400,{"error":f"missing field {e}"})
         except Exception: return send(500,{"error":"Internal error."})  # e.g. mailer down; no detail leak

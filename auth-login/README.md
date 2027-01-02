@@ -351,3 +351,30 @@ auth-login/
 
 MIT — see [LICENSE](LICENSE). Free to use, copy, modify and distribute,
 including commercially, with the copyright notice retained.
+
+> **Google-primary hosts:** set `gmail_otp_enabled=False` — guest UI shows only "Continue with Google" (no OTP button) plus direct email+passcode login; create/forgot use a "verification code" label only.
+
+## Login best practices (2 Jan 2027 sync)
+
+HttpOnly cookie sessions only for browser flows (no token in JSON or
+JS storage), SameSite=Lax + Origin check + CSRF double-submit on
+cookie mutations, session rotation on login (presented session
+killed), dummy-hash timing for unknown/Google-only accounts, local
+breached/common password denylist (leet/keyboard/repeat/identity
+terms; HIBP k-anonymity hook OFF by default, no external call),
+device session list + revoke one/others (`GET /auth/sessions`),
+audit events + alert hook (lockout, password reset, admin login,
+MFA disable), TOTP MFA enroll/verify/disable with re-authentication,
+secret encrypted at rest when `AUTH_TOTP_SECRET_KEY` is set,
+hashed single-use recovery codes, enforcement at login/admin login
+only when enrollment is active. Passkey/WebAuthn is flag-gated off
+(`passkey_enabled=False`) pending device UAT.
+
+## Final module (verified working, 2 Jan 2027)
+
+- Email is the visible User ID (case-insensitive); internal ID is admin-audit only, never guest-facing.
+- Unique email and unique WhatsApp/mobile across individual, Google-claim and admin-created accounts; duplicate mobile returns 409 with clear guidance; admin override needs reason + audit row.
+- Google OIDC primary, no OTP button; Google/Gmail users have no set/change/forgot passcode provision in UI or backend.
+- Individual users: create with verification code (Send again/resend invalidates old code, cooldown + hourly cap), login, change passcode in My Account, forgot passcode; change/forgot reject same/recent (last 5) without burning the code.
+- Tenant/guest passcodes: no common/denylist/identity restriction (`guest_password_screening_enabled=False`); min 8, max 128, confirm-match and reuse rules kept. Admin/owner/staff remain fully screened.
+- HttpOnly cookie sessions, CSRF, session/device list + revoke, audit/alerts, TOTP MFA, passkey flag-off pending device UAT.

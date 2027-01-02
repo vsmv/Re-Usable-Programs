@@ -3,12 +3,18 @@ import hashlib,hmac,json,os,re,secrets,threading,time,uuid
 from typing import Callable
 from urllib.parse import urlencode
 from .config import AuthConfig,GOOGLE_AUTH,GOOGLE_ISSUER,GOOGLE_JWKS,GOOGLE_RECOVERY_URL,GOOGLE_TOKEN
-from .crypto import DUMMY_HASH,b64u_dec,hash_password,new_token,pkce_pair,token_hash,verify_password,verify_rs256
+from .crypto import DUMMY_HASH,b64u_dec,decrypt_secret,encrypt_secret,hash_password,new_token,password_denied,pkce_pair,token_hash,verify_password,verify_rs256
 from .store import MemoryStore,Store
 from .ui import account_actions as _account_actions
 
 class AuthError(Exception):
     def __init__(self,msg:str,status:int=400): super().__init__(msg); self.status=status
+class MfaRequired(AuthError):
+    """First factor proven, TOTP pending. Carries the single-use
+    pending-challenge token; NO session exists yet."""
+    def __init__(self,mfa_token:str):
+        super().__init__("Authenticator code required.",401)
+        self.mfa_token=mfa_token; self.mfa_required=True
 GENERIC="If an account exists for that email, instructions have been sent."
 BAD_CRED="Invalid email or password."
 NO_PASSWORD_PROVISION="This account does not use a local password. There is no password to set or change."
@@ -40,9 +46,9 @@ class AuthService:
     """Reusable auth pearl. mailer(email,subject,body)->None injected by host app.
     http_post(url,data)->dict / http_get(url)->dict injected for Google (mockable, no hard deps)."""
     def __init__(self,cfg:AuthConfig,store:Store|None=None,mailer:Callable|None=None,
-                 http_post:Callable|None=None,http_get:Callable|None=None,clock:Callable[[],float]=time.time):
+                 http_post:Callable|None=None,http_get:Callable|None=None,clock:Callable[[],float]=time.time,alert_hook:Callable|None=None):
         self.cfg=cfg; self.store=store or MemoryStore(); self.mailer=mailer or (lambda *a:None)
-        self.http_post=http_post; self.http_get=http_get; self.clock=clock; self.audit:list[dict]=[]
+        self.http_post=http_post; self.http_get=http_get; self.clock=clock; self.audit:list[dict]=[]; self.alert_hook=alert_hook; self.alerts:list[dict]=[]
         # OTPs are 6 digits (low entropy): store HMAC with a server pepper,
         # never a bare hash. Set cfg.otp_pepper_env in prod/multi-instance;
         # otherwise a per-process pepper (codes die on restart, 10-min TTL).
@@ -53,6 +59,12 @@ class AuthService:
         return hmac.new(self._otp_pepper,f"{norm(email)}:{code.strip()}".encode(),hashlib.sha256).hexdigest()
     def _log(self,event:str,user_id:str=""):
         self.audit.append({"event":event,"user_id":user_id,"app":self.cfg.app_id,"at":self.clock()})  # never secrets/tokens
+    def _alert(self,event:str,user_id:str=""):
+        rec={"event":event,"user_id":user_id,"app":self.cfg.app_id,"at":self.clock()}
+        self.alerts.append(rec)
+        if self.alert_hook:
+            try: self.alert_hook(rec)
+            except Exception: pass
     # ---- users / sessions ----
     def _user_by_email(self,email):
         r=self.store.get("email_index",norm(email))
@@ -99,22 +111,34 @@ class AuthService:
                 "password_change_allowed":allowed,
                 "same_gmail_login":method=="gmail_otp"}
     def account_actions(self,u:dict)->list: return _account_actions(self.public_user(u))
-    def _check_password(self,password:str):
+    def _check_password(self,password:str,email:str="",privileged:bool=False):
         if len(password)<self.cfg.min_password_len: raise AuthError(f"Password must be at least {self.cfg.min_password_len} characters.")
         if len(password)>self.cfg.max_password_len: raise AuthError("Password is too long.")
+        # Tenant/guest screening is host-configurable; admin/staff
+        # (privileged) always retain common/denylist/identity checks.
+        if (privileged or getattr(self.cfg,"guest_password_screening_enabled",True)) and password_denied(password,email,getattr(self.cfg,"denied_password_terms",())):
+            raise AuthError("Password too common; choose a different, stronger password.")
     def require_role(self,raw_session:str,role:str)->dict:
         u=self.session_user(raw_session)
         if not u: raise AuthError("Sign in again.",401)
         if u.get("role",self.cfg.default_role)!=role: raise AuthError("Not allowed for this role.",403)
         return u
-    def _session(self,user_id:str)->str:
-        raw=new_token(); self.store.put("sessions",token_hash(raw),
-            {"user_id":user_id,"exp":self.clock()+self.cfg.session_ttl,"csrf":new_token(16)})
+    def _session(self,user_id:str,ua:str="",ip:str="")->str:
+        raw=new_token()
+        seen=any((self.store.get("sessions",h) or {}).get("ua")==ua
+                 for h in (self.store.get("user_sessions",user_id) or {"hashes":[]})["hashes"])
+        self.store.put("sessions",token_hash(raw),
+            {"user_id":user_id,"exp":self.clock()+self.cfg.session_ttl,"csrf":new_token(16),
+             "created":self.clock(),"last_seen":self.clock(),"ua":str(ua or "")[:200],
+             "ip_hash":hashlib.sha256(str(ip).encode()).hexdigest()[:16] if ip else ""})
+        if not seen: self._log("new_device_session",user_id)
         return raw
     def session_user(self,raw:str|None)->dict|None:
         if not raw: return None
         s=self.store.get("sessions",token_hash(raw))
         if not s or s["exp"]<self.clock(): return None
+        if self.clock()-(s.get("last_seen") or 0)>60:
+            s["last_seen"]=self.clock(); self.store.put("sessions",token_hash(raw),s)
         u=self.store.get("users",s["user_id"])
         if not u: return None
         # Setting trace: disabling a mode revokes its live sessions too.
@@ -140,15 +164,69 @@ class AuthService:
         for h in hashes:
             if h!=keep: self.store.delete("sessions",h)
         self.store.put("user_sessions",user_id,{"hashes":[keep] if keep else []})
-    def _issue(self,user_id:str)->str:
-        raw=self._session(user_id); idx=self.store.get("user_sessions",user_id) or {"hashes":[]}
+    def _record_login_fail(self,key:str,u:dict|None=None):
+        now=self.clock()
+        fail=self.store.get("login_fail",key) or {"n":0,"until":0}
+        fail["n"]+=1
+        locked=fail["n"]>=self.cfg.login_max_failures
+        if locked: fail={"n":0,"until":now+self.cfg.login_lockout}
+        self.store.put("login_fail",key,fail)
+        if locked:
+            self._log("login_lockout",u["id"] if u else "")
+            self._alert("login_lockout",u["id"] if u else "")
+        return locked
+    def _mfa_or_issue(self,u:dict,totp_code=None,ua:str="",ip:str="",presented_raw:str|None=None)->str:
+        """P1-3: every login path gates on active TOTP. Inline code
+        passes; absent code -> MfaRequired pending challenge."""
+        if self.totp_active(u["id"]):
+            if totp_code:
+                if not self._totp_gate(u,totp_code):
+                    self._record_login_fail(f"login:{u['id']}",u)
+                    self._log("login_fail",u["id"])
+                    raise AuthError("Authenticator code required.",401)
+            else:
+                raw=new_token()
+                self.store.put("mfa_challenges",token_hash(raw),
+                    {"user_id":u["id"],"exp":self.clock()+300,"attempts":0})
+                self._log("mfa_challenge",u["id"])
+                raise MfaRequired(raw)
+        return self._issue(u["id"],ua,ip,presented_raw)
+    def verify_mfa(self,mfa_token:str,code:str,ua:str="",ip:str="")->str:
+        with self._auth_lock:
+            rec=self.store.get("mfa_challenges",token_hash(mfa_token or ""))
+            if not rec or rec["exp"]<self.clock():
+                raise AuthError("Authenticator step expired; login again.",401)
+            u=self.store.get("users",rec["user_id"])
+            if not u: raise AuthError("Authenticator step expired; login again.",401)
+            if not self.totp_active(u["id"]):
+                # TOTP disabled after challenge issued: void it.
+                self.store.delete("mfa_challenges",token_hash(mfa_token))
+                raise AuthError("Authenticator step expired; login again.",401)
+            key=f"login:{u['id']}"
+            fail=self.store.get("login_fail",key) or {"n":0,"until":0}
+            if fail["until"]>self.clock(): raise AuthError(BAD_CRED,429)
+            if not self._totp_gate(u,code):
+                rec["attempts"]=rec.get("attempts",0)+1
+                if rec["attempts"]>=5:
+                    self.store.delete("mfa_challenges",token_hash(mfa_token))
+                else:
+                    self.store.put("mfa_challenges",token_hash(mfa_token),rec)
+                self._record_login_fail(key,u)
+                raise AuthError("Authenticator code required.",401)
+            self.store.delete("mfa_challenges",token_hash(mfa_token))
+            self.store.delete("login_fail",key)
+            self._log("login",u["id"])
+            return self._issue(u["id"],ua,ip)
+    def _issue(self,user_id:str,ua:str="",ip:str="",presented_raw:str|None=None)->str:
+        if presented_raw: self.logout(presented_raw)  # rotation/fixation
+        raw=self._session(user_id,ua,ip); idx=self.store.get("user_sessions",user_id) or {"hashes":[]}
         idx["hashes"].append(token_hash(raw)); self.store.put("user_sessions",user_id,idx); return raw
     # ---- email + password ----
     def register(self,email:str,password:str,display_name:str="")->str:
         """Create password account UNVERIFIED and send one-time email OTP.
         Returns generic message, NO session: verify email once, then login with password."""
         if not self.cfg.password_login_enabled: raise AuthError("Password registration is disabled for this app.",403)
-        self._check_password(password)
+        self._check_password(password,email)
         if (self.cfg.is_gmail(email) or self.cfg.is_gmail(norm(email))) and not self.cfg.allow_gmail_password_registration:
             raise AuthError("Gmail accounts sign in with Gmail + OTP. No password is set for Gmail login.",400)
         if self._user_by_email(email): raise AuthError(GENERIC,409)  # no enumeration detail
@@ -190,9 +268,9 @@ class AuthService:
         if not u: raise AuthError("Invalid or expired code.",401)
         u["email_verified"]=True; self.store.put("users",u["id"],u)
         self._log("email_verified",u["id"]); return True
-    def login(self,email:str,password:str)->str:
-        with self._auth_lock: return self._login(email,password)
-    def _login(self,email:str,password:str)->str:
+    def login(self,email:str,password:str,totp_code:str|None=None,ua:str="",ip:str="",presented_raw:str|None=None)->str:
+        with self._auth_lock: return self._login(email,password,totp_code,ua,ip,presented_raw)
+    def _login(self,email:str,password:str,totp_code=None,ua="",ip="",presented_raw=None)->str:
         if not self.cfg.password_login_enabled: raise AuthError("Password login is disabled for this app.",403)
         email=norm(email); now=self.clock()
         if not self.cfg.email_allowed(email): raise AuthError(BAD_CRED,401)
@@ -207,11 +285,17 @@ class AuthService:
         ok=verify_password(u["password_hash"] if u and u["password_hash"] else DUMMY_HASH,password)
         if not u or not u["password_hash"] or not ok:
             fail["n"]+=1
-            if fail["n"]>=self.cfg.login_max_failures: fail={"n":0,"until":now+self.cfg.login_lockout}
-            self.store.put("login_fail",key,fail); self._log("login_fail"); raise AuthError(BAD_CRED,401)
+            locked=fail["n"]>=self.cfg.login_max_failures
+            if locked: fail={"n":0,"until":now+self.cfg.login_lockout}
+            self.store.put("login_fail",key,fail); self._log("login_fail")
+            if locked: self._log("login_lockout",u["id"] if u else ""); self._alert("login_lockout",u["id"] if u else "")
+            raise AuthError(BAD_CRED,401)
+        if not self._totp_gate(u,totp_code):
+            self._record_login_fail(key,u)
+            self._log("login_fail",u["id"]); raise AuthError("Authenticator code required.",401)
         if self.cfg.require_email_verification and not u.get("email_verified",True):
             raise AuthError("Verify your email with the one-time code sent at registration, then sign in with your password.",403)
-        self.store.delete("login_fail",key); self._log("login",u["id"]); return self._issue(u["id"])
+        self.store.delete("login_fail",key); self._log("login",u["id"]); return self._issue(u["id"],ua,ip,presented_raw)
     def change_password(self,raw_session:str,current:str,new:str)->None:
         with self._auth_lock: return self._change_password(raw_session,current,new)
     def _change_password(self,raw_session:str,current:str,new:str)->None:
@@ -225,7 +309,7 @@ class AuthService:
             raise AuthError("Password login is disabled for this app.",403)
         if not u["password_hash"] or not verify_password(u["password_hash"],current):
             raise AuthError(BAD_CRED,401)  # recent re-auth: stolen session alone cannot lock owner out
-        self._check_password(new)
+        self._check_password(new,u.get("email",""),privileged=(u.get("role")==self.cfg.admin_role))
         u["password_hash"]=hash_password(new); self.store.put("users",u["id"],u)
         self.revoke_all_sessions(u["id"],keep_raw=raw_session); self._log("password_change",u["id"])
     def set_password(self,raw_session:str,new:str,current:str="")->None:
@@ -247,21 +331,25 @@ class AuthService:
             self.mailer(u["email"],f"Reset your {self.cfg.app_id} password",f"Reset link (valid {self.cfg.reset_ttl//60} min, single use): {link}")
             self._log("reset_requested",u["id"])
         return GENERIC  # identical for unknown / Google-only accounts
-    def reset_password(self,raw_token:str,new:str):
-        with self._auth_lock: return self._reset_password(raw_token,new)
-    def _reset_password(self,raw_token:str,new:str)->None:
+    def reset_password(self,raw_token:str,new:str,totp_code:str|None=None):
+        with self._auth_lock: return self._reset_password(raw_token,new,totp_code)
+    def _reset_password(self,raw_token:str,new:str,totp_code=None)->None:
         rec=self.store.get("reset_tokens",token_hash(raw_token))
         if not rec or rec["used"] or rec["exp"]<self.clock(): raise AuthError("Reset link is invalid or expired.",400)
-        self._check_password(new)
-        rec["used"]=True; self.store.put("reset_tokens",token_hash(raw_token),rec)  # burn before use
         u=self.store.get("users",rec["user_id"])
+        if u and self.totp_active(u["id"]) and not self._totp_gate(u,totp_code):
+            # MFA failure burns neither reset token nor password.
+            self._record_login_fail(f"login:{u['id']}",u)
+            raise AuthError("Authenticator code required.",401)
+        self._check_password(new,(u or {}).get("email",""),privileged=bool(u and u.get("role")==self.cfg.admin_role))
+        rec["used"]=True; self.store.put("reset_tokens",token_hash(raw_token),rec)  # burn before use
         if self._method(u)!="password": raise AuthError(NO_PASSWORD_PROVISION,403)
         if u.get("role")==self.cfg.admin_role and not self.cfg.admin_login_enabled:
             raise AuthError("Admin login is disabled for this app.",403)
         if not self.cfg.password_login_enabled and u.get("role")!=self.cfg.admin_role:
             raise AuthError("Password login is disabled for this app.",403)
         u["password_hash"]=hash_password(new); u["email_verified"]=True; self.store.put("users",u["id"],u)
-        self.revoke_all_sessions(u["id"]); self._log("password_reset",u["id"])
+        self.revoke_all_sessions(u["id"]); self._log("password_reset",u["id"]); self._alert("password_reset",u["id"])
     # ---- forgot password via email OTP (ANY email provider: OTP goes to the mailbox) ----
     def request_reset_otp(self,email:str):
         with self._auth_lock: return self._request_reset_otp(email)
@@ -324,9 +412,9 @@ class AuthService:
             self.store.put("otps",email,{"hash":self._otp_hash(email,code),"exp":self.clock()+self.cfg.otp_ttl,"attempts":0})
             self.mailer(email,f"Your {self.cfg.app_id} sign-in code",f"Code: {code} (valid {self.cfg.otp_ttl//60} min)")
         return GENERIC
-    def verify_otp(self,email:str,code:str):
-        with self._auth_lock: return self._verify_otp(email,code)
-    def _verify_otp(self,email:str,code:str)->str:
+    def verify_otp(self,email:str,code:str,totp_code:str|None=None):
+        with self._auth_lock: return self._verify_otp(email,code,totp_code)
+    def _verify_otp(self,email:str,code:str,totp_code=None)->str:
         if not self.cfg.otp_login_enabled: raise AuthError("OTP login is disabled. Verify email once at registration, then sign in with your password.",403)
         if self.cfg.is_gmail(email) and not self.cfg.gmail_otp_enabled:
             raise AuthError("Gmail + OTP login is disabled for this app.",403)
@@ -343,7 +431,7 @@ class AuthService:
         if existing and self._method(existing) in ("password","google_oidc"):
             raise AuthError("Sign in with your password.",403)  # never downgrade passcode/OIDC accounts
         u=existing or self._create_user(email,email_verified=True,login_method="gmail_otp" if self.cfg.is_gmail(email) else "email_otp")
-        self._log("otp_login",u["id"]); return self._issue(u["id"])
+        self._log("otp_login",u["id"]); return self._mfa_or_issue(u,totp_code)
     # ---- Gmail + OTP login (manual OTP flow; NOT Google OAuth) ----
     # Same Gmail ID (case/space-insensitive) + OTP returns the same
     # backend-authoritative user ID. No password is ever set/changed/forgotten.
@@ -369,9 +457,9 @@ class AuthService:
                         f"Sign-in code: {code} (valid {self.cfg.otp_ttl//60} min, one-time).")
             self._log("gmail_otp_requested")
         return GENERIC
-    def verify_gmail_otp(self,email:str,code:str):
-        with self._auth_lock: return self._verify_gmail_otp(email,code)
-    def _verify_gmail_otp(self,email:str,code:str)->str:
+    def verify_gmail_otp(self,email:str,code:str,totp_code:str|None=None):
+        with self._auth_lock: return self._verify_gmail_otp(email,code,totp_code)
+    def _verify_gmail_otp(self,email:str,code:str,totp_code=None)->str:
         if not self.cfg.gmail_otp_enabled: raise AuthError("Gmail + OTP login is disabled for this app.",403)
         email=norm(email); rec=self.store.get("gmail_otps",email)
         if not rec or rec["exp"]<self.clock(): raise AuthError("Invalid or expired code.",401)
@@ -391,14 +479,14 @@ class AuthService:
             self._log("gmail_register",u["id"])
         elif rec.get("name") and not u.get("display_name"):
             u["display_name"]=rec["name"]; self.store.put("users",u["id"],u)
-        self._log("gmail_otp_login",u["id"]); return self._issue(u["id"])
+        self._log("gmail_otp_login",u["id"]); return self._mfa_or_issue(u,totp_code)
     # ---- admin / staff (separate entry, passcode retained) ----
     def create_admin(self,identifier:str,email:str,password:str)->dict:
         with self._create_lock: return self._create_admin(identifier,email,password)
     def _create_admin(self,identifier:str,email:str,password:str)->dict:
         """Host bootstrap only (never a public route). Identifier e.g. 'admin'."""
         if not self.cfg.admin_login_enabled: raise AuthError("Admin login is disabled for this app.",403)
-        self._check_password(password)
+        self._check_password(password,email,privileged=True)
         if (self.cfg.is_gmail(email) or self.cfg.is_gmail(norm(email))) and not self.cfg.allow_gmail_password_registration:
             raise AuthError("Admin passcode accounts use a non-Gmail email; Gmail has no password provision.",400)
         ident=identifier.strip().lower()
@@ -408,9 +496,9 @@ class AuthService:
                             login_method="password",role=self.cfg.admin_role)
         self.store.put("admin_index",ident,{"id":u["id"]}); self._log("admin_created",u["id"])
         return u
-    def admin_login(self,identifier:str,password:str)->str:
-        with self._auth_lock: return self._admin_login(identifier,password)
-    def _admin_login(self,identifier:str,password:str)->str:
+    def admin_login(self,identifier:str,password:str,totp_code:str|None=None,ua:str="",ip:str="",presented_raw:str|None=None)->str:
+        with self._auth_lock: return self._admin_login(identifier,password,totp_code,ua,ip,presented_raw)
+    def _admin_login(self,identifier:str,password:str,totp_code=None,ua="",ip="",presented_raw=None)->str:
         if not self.cfg.admin_login_enabled: raise AuthError("Admin login is disabled for this app.",403)
         ident=identifier.strip().lower(); now=self.clock()
         r=self.store.get("admin_index",ident)
@@ -421,11 +509,18 @@ class AuthService:
         ok=verify_password(u["password_hash"] if u and u.get("password_hash") else DUMMY_HASH,password)
         if not u or u.get("role")!=self.cfg.admin_role or not ok:
             fail["n"]+=1
-            if fail["n"]>=self.cfg.login_max_failures: fail={"n":0,"until":now+self.cfg.login_lockout}
+            locked=fail["n"]>=self.cfg.login_max_failures
+            if locked: fail={"n":0,"until":now+self.cfg.login_lockout}
             self.store.put("login_fail",key,fail); self._log("admin_login_fail")
+            if locked: self._alert("login_lockout",u["id"] if u else "")
             raise AuthError(BAD_CRED,401)
+        if not self._totp_gate(u,totp_code):
+            self._record_login_fail(key,u)
+            self._log("admin_login_fail",u["id"])
+            raise AuthError("Authenticator code required.",401)
         self.store.delete("login_fail",key); self._log("admin_login",u["id"])
-        return self._issue(u["id"])
+        self._alert("admin_login",u["id"])
+        return self._issue(u["id"],ua,ip,presented_raw)
     # ---- Google OIDC (authorization code + PKCE) ----
     def google_start(self,next_path:str="/")->str:
         if not self.cfg.google_oidc_enabled: raise AuthError("Google login is disabled for this app.",403)
@@ -467,16 +562,19 @@ class AuthService:
         import hmac
         if not hmac.compare_digest(str(claims.get("nonce","")),expected_nonce): raise AuthError("Invalid identity token.",401)
         return claims
-    def _login_oidc(self,claims:dict)->str:
+    def _login_oidc(self,claims:dict,totp_code=None)->str:
         ident=f"{claims['iss']}|{claims['sub']}"  # identity = iss+sub, never email
         r=self.store.get("identities",ident)
-        if r: self._log("google_login",r["id"]); return self._issue(r["id"])
+        if r:
+            u=self.store.get("users",r["id"])
+            self._log("google_login",r["id"])
+            return self._mfa_or_issue(u,totp_code)
         email=norm(claims.get("email",""))
         if not email or claims.get("email_verified") is not True: raise AuthError("Verify your email with Google, then try again.",403)
         if self._user_by_email(email):
             raise AuthError("An account already exists for this email. Sign in the original way, then connect Google in settings.",409)
         u=self._create_user(email,email_verified=True,login_method="google_oidc",display_name=claims.get("name","")); self.store.put("identities",ident,{"id":u["id"]})
-        self._log("google_register",u["id"]); return self._issue(u["id"])
+        self._log("google_register",u["id"]); return self._mfa_or_issue(u,totp_code)
     def link_google(self,raw_session:str,claims:dict)->None:
         if not self.cfg.google_oidc_enabled: raise AuthError("Google login is disabled for this app.",403)
         if not isinstance(claims,dict) or not claims.get("iss") or not claims.get("sub"):
@@ -490,3 +588,215 @@ class AuthService:
         if existing and existing["id"]!=u["id"]:
             raise AuthError("This Google account is already linked to another user.",409)
         self.store.put("identities",ident,{"id":u["id"]}); self._log("google_linked",u["id"])
+
+    # ---- device sessions + MFA readiness (2 Jan 2027 sync) ----
+    def list_sessions(self, raw_session):
+        """Own sessions: created/last seen/UA/IP-hash/current.
+        Token hashes never returned."""
+        u = self.session_user(raw_session)
+        if not u:
+            raise AuthError("Sign in again.", 401)
+        cur = token_hash(raw_session)
+        out = []
+        idx = self.store.get("user_sessions", u["id"]) or {"hashes": []}
+        hashes = set(idx["hashes"])
+        if hasattr(self.store, "keys"):
+            for h in self.store.keys("sessions"):
+                s = self.store.get("sessions", h)
+                if s and s.get("user_id") == u["id"]:
+                    hashes.add(h)
+        for h in hashes:
+            s = self.store.get("sessions", h)
+            if not s or s["exp"] < self.clock():
+                continue
+            out.append({"id": h[:16], "created": s.get("created"),
+                        "last_seen": s.get("last_seen"),
+                        "expires": s["exp"],
+                        "user_agent": s.get("ua") or "",
+                        "ip": (s.get("ip_hash") or "")[:8],
+                        "current": h == cur})
+        return sorted(out, key=lambda x: x["created"] or 0)
+    def revoke_session(self, raw_session, session_id):
+        u = self.session_user(raw_session)
+        if not u:
+            raise AuthError("Sign in again.", 401)
+        idx = self.store.get("user_sessions", u["id"]) or {"hashes": []}
+        for h in list(idx["hashes"]):
+            if h[:16] == session_id:
+                self.store.delete("sessions", h)
+                idx["hashes"].remove(h)
+                self.store.put("user_sessions", u["id"], idx)
+                self._log("session_revoke", u["id"])
+                return {"revoked": 1}
+        raise AuthError("Session not found.", 404)
+    def revoke_other_sessions(self, raw_session):
+        u = self.session_user(raw_session)
+        if not u:
+            raise AuthError("Sign in again.", 401)
+        before = len(self.list_sessions(raw_session))
+        self.revoke_all_sessions(u["id"], keep_raw=raw_session)
+        self._log("session_revoke_others", u["id"])
+        return {"revoked": max(0, before - 1)}
+    def _totp_key(self):
+        return os.environ.get(
+            getattr(self.cfg, "totp_secret_key_env", "") or "", "")
+    def _totp_plain(self, stored):
+        if stored and stored.startswith("enc:v1:"):
+            return decrypt_secret(self._totp_key(), stored)
+        return stored
+    @staticmethod
+    def _totp_code(secret, at):
+        import base64 as _b64, struct as _st
+        counter = int(at // 30)
+        digest = hmac.new(_b64.b32decode(secret),
+                          _st.pack(">Q", counter), hashlib.sha1).digest()
+        o = digest[-1] & 0x0F
+        return f"{(_st.unpack('>I', digest[o:o+4])[0] & 0x7fffffff) % 1000000:06d}"
+    def _totp_match(self, secret_plain, code):
+        if not secret_plain or code is None:
+            return None
+        for d in (-30, 0, 30):
+            at = self.clock() + d
+            if hmac.compare_digest(
+                    str(code).strip(),
+                    self._totp_code(secret_plain, at)):
+                return int(at // 30)
+        return None
+    def _totp_ok(self, secret_plain, code):
+        return self._totp_match(secret_plain, code) is not None
+    def _totp_consume(self, user_id, secret_plain, code):
+        """Replay store: each counter accepted exactly once."""
+        counter = self._totp_match(secret_plain, code)
+        if counter is None:
+            return False
+        r = self.store.get("totp", user_id) or {}
+        used = [c for c in (r.get("used_counters") or [])
+                if c >= int(self.clock() // 30) - 2]
+        if counter in used:
+            return False
+        used.append(counter)
+        r["used_counters"] = used
+        self.store.put("totp", user_id, r)
+        return True
+    def totp_active(self, user_id):
+        r = self.store.get("totp", user_id)
+        return bool(r and r.get("status") == "active")
+    def _totp_gate(self, u, code):
+        """True if no active enrollment or code/recovery valid
+        (recovery single-use, hashed at rest)."""
+        r = self.store.get("totp", u["id"])
+        if not r or r.get("status") != "active":
+            return True
+        if self._totp_consume(u["id"], self._totp_plain(r["secret"]),
+                               code):
+            return True
+        if code:
+            cand = hashlib.sha256(
+                str(code).strip().upper().encode()).hexdigest()
+            hashes = r.get("recovery_hashes") or []
+            for h in hashes:
+                if h and hmac.compare_digest(h, cand):
+                    r["recovery_hashes"] = [
+                        x if x != h else None for x in hashes]
+                    self.store.put("totp", u["id"], r)
+                    self._log("mfa_recovery_used", u["id"])
+                    return True
+        return False
+    def request_totp_reauth_otp(self, raw_session):
+        """Email OTP proof for passwordless (Google/Gmail) enroll."""
+        u = self.session_user(raw_session)
+        if not u:
+            raise AuthError("Sign in again.", 401)
+        code = f"{secrets.randbelow(1000000):06d}"
+        self.store.put("totp_reauth_otps", u["email"],
+                       {"hash": self._otp_hash(u["email"], code),
+                        "exp": self.clock() + self.cfg.otp_ttl,
+                        "attempts": 0})
+        self.mailer(u["email"], f"{self.cfg.app_id} 2FA code",
+                    f"2FA re-authentication code: {code} "
+                    f"(valid {self.cfg.otp_ttl//60} min, one-time).")
+        return {"status": "accepted"}
+    def totp_enroll(self, raw_session, current_password=None,
+                    current_code=None, otp_code=None):
+        """Re-auth required: passcode, email OTP proof for
+        passwordless accounts, or current code if active. Client
+        reauth flags are never accepted (no such parameter)."""
+        u = self.session_user(raw_session)
+        if not u:
+            raise AuthError("Sign in again.", 401)
+        existing = self.store.get("totp", u["id"])
+        if existing and existing.get("status") == "active":
+            if not current_code or not self._totp_gate(u, current_code):
+                raise AuthError("Current 2FA code required.", 403)
+        elif u.get("password_hash"):
+            if not current_password or not verify_password(
+                    u["password_hash"], current_password):
+                raise AuthError("Re-authentication required.", 403)
+        else:
+            rec = self.store.get("totp_reauth_otps", u["email"])
+            ok = bool(rec and rec["exp"] >= self.clock() and otp_code
+                      and hmac.compare_digest(
+                          rec["hash"],
+                          self._otp_hash(u["email"], str(otp_code))))
+            if rec:
+                rec["attempts"] = rec.get("attempts", 0) + 1
+                if ok or rec["attempts"] > self.cfg.otp_max_attempts:
+                    self.store.delete("totp_reauth_otps", u["email"])
+                else:
+                    self.store.put("totp_reauth_otps", u["email"], rec)
+            if not ok:
+                raise AuthError("Re-authentication required: email "
+                                "verification code needed.", 403)
+        import base64 as _b64
+        secret = _b64.b32encode(secrets.token_bytes(20)).decode()
+        key = self._totp_key()
+        stored = encrypt_secret(key, secret) if key else secret
+        self.store.put("totp", u["id"],
+                       {"secret": stored, "status": "pending",
+                        "created": self.clock()})
+        self._log("mfa_enroll", u["id"])
+        return {"secret": secret, "status": "pending",
+                "note": "verify a code to activate; shown once"}
+    def totp_verify(self, raw_session, code):
+        u = self.session_user(raw_session)
+        if not u:
+            raise AuthError("Sign in again.", 401)
+        r = self.store.get("totp", u["id"])
+        if not r:
+            raise AuthError("2FA not enrolled.", 400)
+        if not self._totp_consume(u["id"],
+                                  self._totp_plain(r["secret"]), code):
+            self._log("mfa_verify_fail", u["id"])
+            raise AuthError("Invalid 2FA code.", 401)
+        r = self.store.get("totp", u["id"])
+        out = {"status": "active"}
+        if r.get("status") != "active":
+            recovery = ["-".join(secrets.token_hex(2).upper()
+                                 for _ in range(3))
+                        for _ in range(8)]
+            r["recovery_hashes"] = [
+                hashlib.sha256(c.encode()).hexdigest()
+                for c in recovery]
+            out["recovery_codes"] = recovery
+        r["status"] = "active"
+        self.store.put("totp", u["id"], r)
+        self._log("mfa_verify", u["id"])
+        return out
+    def totp_disable(self, raw_session, code=None,
+                     current_password=None):
+        u = self.session_user(raw_session)
+        if not u:
+            raise AuthError("Sign in again.", 401)
+        r = self.store.get("totp", u["id"])
+        if not r or r.get("status") != "active":
+            raise AuthError("2FA not active.", 400)
+        ok = self._totp_gate(u, code) if code else False
+        # F2: passcode alone never disables 2FA; the passcode
+        # argument is accepted for compatibility and ignored.
+        if not ok:
+            raise AuthError("Current 2FA code required.",
+                            403)
+        self.store.delete("totp", u["id"])
+        self._log("mfa_disable", u["id"])
+        self._alert("mfa_disabled", u["id"])
+        return {"status": "disabled"}

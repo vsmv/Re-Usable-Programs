@@ -47,10 +47,10 @@ class PasswordFlow(unittest.TestCase):
         with self.assertRaises(AuthError): self.svc.register("a@b.com","correct-horse-2")
     def test_change_password_revokes_others_keeps_current(self):
         s1=reg(self.svc,self.mail,"a@b.com"); s2=self.svc.login("a@b.com","correct-horse-1")
-        with self.assertRaises(AuthError): self.svc.change_password(s1,"wrong-current","new-password-99")
-        self.svc.change_password(s1,"correct-horse-1","new-password-99")
+        with self.assertRaises(AuthError): self.svc.change_password(s1,"wrong-current","brand-new-pass-99")
+        self.svc.change_password(s1,"correct-horse-1","brand-new-pass-99")
         self.assertIsNotNone(self.svc.session_user(s1)); self.assertIsNone(self.svc.session_user(s2))
-        self.svc.login("a@b.com","new-password-99")
+        self.svc.login("a@b.com","brand-new-pass-99")
 
 class ForgotFlow(unittest.TestCase):
     def setUp(self): self.svc,self.mail,self.clock=make(); self.sess=reg(self.svc,self.mail,"a@b.com"); self.mail.clear()

@@ -31,7 +31,7 @@ class AuthConfig:
     max_password_len:int=128
     # Finalised login modes (all configurable per app):
     password_login_enabled:bool=True        # individual non-Gmail email + passcode
-    gmail_otp_enabled:bool=True             # Gmail + OTP login, NO password provision
+    gmail_otp_enabled:bool=True             # set False when Google OIDC primary: no OTP button
     gmail_domains:tuple[str,...]=("gmail.com","googlemail.com")
     allow_gmail_password_registration:bool=False  # Gmail addresses use Gmail+OTP/OIDC
     google_oidc_enabled:bool=True           # separate provider mode, same no-local-password rule
@@ -43,6 +43,12 @@ class AuthConfig:
     otp_login_enabled:bool=False       # legacy generic email-OTP login; Gmail+OTP is separate above
     otp_pepper_env:str="AUTH_OTP_PEPPER"  # env NAME; set in prod/multi-instance (OTP HMAC pepper)
     require_email_verification:bool=True  # one-time OTP verifies email at registration
+    hibp_k_anonymity_enabled:bool=False  # external call, OFF default
+    totp_secret_key_env:str="AUTH_TOTP_SECRET_KEY"  # env NAME; encrypts TOTP secret at rest
+    passkey_enabled:bool=False  # WebAuthn flag, off until device UAT
+    denied_password_terms:tuple[str,...]=()  # business/identity terms
+    guest_password_screening_enabled:bool=True  # False: tenant/guest no common/denylist/identity restriction (min/max kept); admin always screened
+    trusted_proxies:tuple[str,...]=()  # X-Forwarded-For honoured only from these peers (IP/CIDR)
     def __post_init__(self):
         if not self.app_id or not self.base_url.startswith(("https://","http://localhost","http://127.0.0.1")):
             raise ValueError("app_id and https base_url (or localhost dev) required")

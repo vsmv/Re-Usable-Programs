@@ -52,8 +52,8 @@ class GmailOtpContract(unittest.TestCase):
         actions = account_actions(svc.public_user(u))
         self.assertNotIn("change_password", actions)
         self.assertNotIn("set_password", actions)
-        for fn in (lambda: svc.change_password(s, "x", "new-password-99"),
-                   lambda: svc.set_password(s, "new-password-99")):
+        for fn in (lambda: svc.change_password(s, "x", "brand-new-pass-99"),
+                   lambda: svc.set_password(s, "brand-new-pass-99")):
             with self.assertRaises(AuthError) as c: fn()
             self.assertEqual(c.exception.status, 403)
         # forgot/reset: enumeration-safe generic, but NO mail, NO grant, hash stays None
@@ -106,7 +106,7 @@ class IndividualAndAdmin(unittest.TestCase):
         self.assertEqual(pub["login_method"], "password")
         self.assertTrue(pub["passcode_required"] and pub["password_change_allowed"])
         self.assertIn("change_password", account_actions(pub))
-        svc.change_password(s, "correct-horse-1", "new-password-99")
+        svc.change_password(s, "correct-horse-1", "brand-new-pass-99")
         svc.request_reset_otp("person@example.com")
         code = re.search(r"code: (\d{6})", mail[-1][2]).group(1)
         svc.reset_password(svc.verify_reset_otp("person@example.com", code),
@@ -115,9 +115,9 @@ class IndividualAndAdmin(unittest.TestCase):
 
     def test_admin_entry_post_only_role_and_lockout(self):
         svc, mail, _ = make()
-        admin = svc.create_admin("admin", "admin@example.com", "admin-pass-1234")
+        admin = svc.create_admin("admin", "admin@example.com", "owner-strong-1234")
         self.assertEqual(svc.public_user(admin)["role"], "admin")
-        s = svc.admin_login("admin", "admin-pass-1234")
+        s = svc.admin_login("admin", "owner-strong-1234")
         self.assertEqual(svc.require_role(s, "admin")["id"], admin["id"])
         # regular user cannot use admin login / role gate
         svc.register("person@example.com", "correct-horse-1")
@@ -131,7 +131,7 @@ class IndividualAndAdmin(unittest.TestCase):
         for _ in range(8):
             with self.assertRaises(AuthError): svc.admin_login("admin", "wrong-password")
         with self.assertRaises(AuthError) as c:
-            svc.admin_login("admin", "admin-pass-1234")
+            svc.admin_login("admin", "owner-strong-1234")
         self.assertEqual(c.exception.status, 429)
 
 
@@ -306,24 +306,24 @@ class Round3Regressions(unittest.TestCase):
     def test_parallel_lockout_and_admin_per_account(self):
         import threading
         svc, mail, _ = make()
-        svc.create_admin("admin", "admin@example.com", "admin-pass-1234")
+        svc.create_admin("admin", "admin@example.com", "owner-strong-1234")
         def bad():
             try: svc.admin_login("admin", "wrong-password")
             except AuthError: pass
         threads = [threading.Thread(target=bad) for _ in range(16)]
         [th.start() for th in threads]; [th.join() for th in threads]
-        for fn in (lambda: svc.admin_login("admin", "admin-pass-1234"),
-                   lambda: svc.admin_login("admin@example.com", "admin-pass-1234"),
-                   lambda: svc.login("admin@example.com", "admin-pass-1234")):
+        for fn in (lambda: svc.admin_login("admin", "owner-strong-1234"),
+                   lambda: svc.admin_login("admin@example.com", "owner-strong-1234"),
+                   lambda: svc.login("admin@example.com", "owner-strong-1234")):
             with self.assertRaises(AuthError) as c: fn()
             self.assertEqual(c.exception.status, 429)
 
     def test_disabled_admin_and_legacy_gmail_bypass_blocked(self):
         svc, mail, _ = make(admin_login_enabled=False)
         object.__setattr__(svc.cfg, "admin_login_enabled", True)
-        svc.create_admin("admin", "admin@example.com", "admin-pass-1234")
+        svc.create_admin("admin", "admin@example.com", "owner-strong-1234")
         object.__setattr__(svc.cfg, "admin_login_enabled", False)
-        with self.assertRaises(AuthError): svc.login("admin@example.com", "admin-pass-1234")
+        with self.assertRaises(AuthError): svc.login("admin@example.com", "owner-strong-1234")
         svc2, mail2, _ = make(gmail_otp_enabled=False, otp_login_enabled=True)
         with self.assertRaises(AuthError): svc2.request_otp("guest@gmail.com")
         self.assertEqual(mail2, [])
@@ -348,7 +348,7 @@ class Round3Regressions(unittest.TestCase):
         svc, mail, _ = make(); results = []
         def create(i):
             try:
-                svc.create_admin("admin", f"admin{i}@example.com", "admin-pass-1234")
+                svc.create_admin("admin", f"admin{i}@example.com", "owner-strong-1234")
                 results.append("ok")
             except AuthError: results.append("err")
         threads = [threading.Thread(target=create, args=(i,)) for i in range(8)]
@@ -419,7 +419,7 @@ class GoogleOidcApiMode(unittest.TestCase):
         self.assertNotIn("change_password", me["body"]["account_actions"])
         # no local password provision via API, passcode login locked, forgot no mail
         r = call("POST", "/auth/change-password",
-                 {"current": "x", "new": "new-password-99"},
+                 {"current": "x", "new": "brand-new-pass-99"},
                  cookie=cookie, csrf=me["body"]["csrf"])
         self.assertEqual(r["status"], 403)
         with self.assertRaises(AuthError) as c:
@@ -447,7 +447,7 @@ class SettingsTrace(unittest.TestCase):
             self.assertNotIn(gone, paths)
         for fn in (lambda: svc.request_gmail_otp("guest@gmail.com"),
                    lambda: svc.login("person@example.com", "correct-horse-1"),
-                   lambda: svc.admin_login("admin", "admin-pass-1234"),
+                   lambda: svc.admin_login("admin", "owner-strong-1234"),
                    lambda: svc.google_start("/")):
             with self.assertRaises(AuthError): fn()
 
@@ -497,8 +497,8 @@ class Round4Regressions(unittest.TestCase):
 
     def test_admin_disabled_revokes_session_and_provision(self):
         svc, mail, _ = make()
-        svc.create_admin("admin", "admin@example.com", "admin-pass-1234")
-        s = svc.admin_login("admin", "admin-pass-1234")
+        svc.create_admin("admin", "admin@example.com", "owner-strong-1234")
+        s = svc.admin_login("admin", "owner-strong-1234")
         object.__setattr__(svc.cfg, "admin_login_enabled", False)
         self.assertIsNone(svc.session_user(s))
         with self.assertRaises(AuthError): svc.require_role(s, "admin")
@@ -524,7 +524,7 @@ class Round5Regressions(unittest.TestCase):
 
     def test_admin_disabled_reset_cannot_redeem(self):
         svc, mail, _ = make()
-        svc.create_admin("admin", "admin@example.com", "admin-pass-1234")
+        svc.create_admin("admin", "admin@example.com", "owner-strong-1234")
         svc.forgot_password("admin@example.com")
         tok = re.search(r"token=([\w\-]+)", mail[-1][2]).group(1)
         svc.request_reset_otp("admin@example.com")
@@ -544,7 +544,7 @@ class Round5Regressions(unittest.TestCase):
         def change(pw):
             try: svc.change_password(s, "correct-horse-1", pw); results.append("ok")
             except AuthError: results.append("err")
-        threads = [threading.Thread(target=change, args=(f"new-password-{i}",))
+        threads = [threading.Thread(target=change, args=(f"brand-new-pass-{i}",))
                    for i in range(4)]
         [th.start() for th in threads]; [th.join() for th in threads]
         self.assertEqual(results.count("ok"), 1)
